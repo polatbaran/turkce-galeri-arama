@@ -139,8 +139,8 @@ def encode_texts(model_name: str, texts: list[str], device) -> np.ndarray:
     return l2n(emb.astype(np.float32))
 
 
-def translate_tr_en(texts: list[str], device) -> list[str]:
-    cache = CACHE_DIR / "tr_en_translations_test.json"
+def translate_tr_en(texts: list[str], device, cache_name: str = "tr_en_translations_test.json") -> list[str]:
+    cache = CACHE_DIR / cache_name
     if cache.exists():
         data = json.loads(cache.read_text(encoding="utf-8"))
         if data.get("model") == TRANSLATOR_MODEL and data.get("src") == texts:
