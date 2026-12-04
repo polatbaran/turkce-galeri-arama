@@ -1,0 +1,33 @@
+# Model files are never committed (regenerate with scripts in ml/)
+models/
+*.onnx
+*.onnx.data
+*.ort
+android/app/src/main/assets/*.onnx
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+ml/cache/
+ml/outputs/
+
+# Android / Gradle
+.gradle/
+build/
+local.properties
+*.apk
+*.aab
+.idea/
+*.iml
+captures/
+.externalNativeBuild/
+.cxx/
+
+# OS / editor
+Thumbs.db
+desktop.ini
+.DS_Store
+.vscode/
+

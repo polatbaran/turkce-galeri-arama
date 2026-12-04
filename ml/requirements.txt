@@ -1,0 +1,14 @@
+# Install torch first with the CUDA index (GPU), or plain `pip install torch torchvision` for CPU:
+#   pip install torch==2.11.0 torchvision==0.26.0 --index-url https://download.pytorch.org/whl/cu128
+torch==2.11.0
+torchvision==0.26.0
+sentence-transformers==6.3.0
+transformers==5.26.0
+datasets==5.2.0
+numpy==2.5.4
+pillow==13.0.0
+onnx==1.23.2
+onnxruntime==1.32.0
+sentencepiece==0.2.3
+sacremoses==0.2.0
+tqdm==4.70.1
