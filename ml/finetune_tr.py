@@ -1,0 +1,280 @@
+"""Fine-tune the multilingual CLIP text encoder for Turkish (architecture unchanged).
+
+Student: sentence-transformers/clip-ViT-B-32-multilingual-v1
+         (DistilBERT multilingual cased -> mean pooling 768 -> Dense 768->512, no bias). All weights trainable.
+
+Losses (--loss):
+  distill     : parallel-sentence distillation on atasoglu/flickr8k-turkish-mt (train):
+                1 - cos(student(TR_mt), teacher(EN)) + 1 - cos(student(EN), teacher(EN))
+                teacher = CLIP ViT-B/32 text encoder (frozen, embeddings precomputed).
+  contrastive : symmetric InfoNCE between student(TR_human) and frozen CLIP ViT-B/32 image embeddings,
+                atasoglu/flickr8k-turkish (train, human-written Turkish captions). One caption per image per batch,
+                so every batch has distinct images (no false negatives from caption duplicates).
+  both        : contrastive + lambda * distill (one batch of each per step).
+
+Model selection: R@1 on the Turkish human-caption validation split (flickr8k-turkish validation, 1,000 images).
+The test split is evaluated once, with the best checkpoint, at the end.
+
+Leakage guard: asserts (by JPEG MD5) that no test image occurs in any train/validation split used here.
+
+Usage:
+  python ml/finetune_tr.py --loss both
+  python ml/finetune_tr.py --loss distill --max-steps 20      # smoke test
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import io
+import json
+import random
+import time
+from datetime import datetime
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from datasets import Image as HFImage
+from datasets import load_dataset
+from PIL import Image
+from sentence_transformers import SentenceTransformer
+
+import eval_retrieval as ev
+
+ROOT = Path(__file__).resolve().parent.parent
+FT_DIR = ROOT / "models" / "finetuned"
+
+
+# --------------------------------------------------------------------------- data
+
+def _md5_rows(ds):
+    return [hashlib.md5(r["image"]["bytes"]).hexdigest() for r in ds]
+
+
+def load_split(name, split):
+    return load_dataset(name, split=split).cast_column("image", HFImage(decode=False))
+
+
+def leakage_check(test_md5: set[str]) -> dict:
+    report = {}
+    for name in (ev.TR_DATASET, ev.MT_DATASET):
+        for split in ("train", "validation"):
+            hits = len(test_md5 & set(_md5_rows(load_split(name, split))))
+            report[f"{name}:{split}"] = hits
+            assert hits == 0, f"LEAKAGE: {hits} test images found in {name}:{split}"
+    return report
+
+
+def tr_human_split(split):
+    """Images (PIL) and per-image list of human Turkish captions from flickr8k-turkish."""
+    ds = load_split(ev.TR_DATASET, split)
+    images, caps = [], []
+    for r in ds:
+        c = [x.strip() for x in (r["caption0"], r["caption1"]) if x and x.strip()]
+        if not c:
+            continue
+        images.append(Image.open(io.BytesIO(r["image"]["bytes"])).convert("RGB"))
+        caps.append(c)
+    return images, caps
+
+
+def mt_pairs_train():
+    """Parallel (TR_mt, EN) caption pairs from flickr8k-turkish-mt train."""
+    ds = load_dataset(ev.MT_DATASET, split="train").remove_columns(["image"])
+    pairs = []
+    for r in ds:
+        for tr, en in zip(r["captions_tr"], r["captions_en"]):
+            if tr.strip() and en.strip():
+                pairs.append((tr.strip(), en.strip()))
+    return pairs
+
+
+def cached(path: Path, fn):
+    if path.exists():
+        return np.load(path)
+    arr = fn()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    np.save(path, arr)
+    return arr
+
+
+# --------------------------------------------------------------------------- model helpers
+
+def student_forward(model: SentenceTransformer, texts: list[str], device) -> torch.Tensor:
+    prep = getattr(model, "preprocess", None) or model.tokenize   # sentence-transformers >= 6 renamed tokenize
+    feats = prep(texts)
+    feats = {k: (v.to(device) if torch.is_tensor(v) else v) for k, v in feats.items()}
+    return model(feats)["sentence_embedding"]
+
+
+@torch.no_grad()
+def encode_eval(model: SentenceTransformer, texts: list[str]) -> np.ndarray:
+    model.eval()
+    emb = model.encode(texts, batch_size=256, convert_to_numpy=True, show_progress_bar=False)
+    return ev.l2n(emb.astype(np.float32))
+
+
+def evaluate(model, caps_per_image, img_emb) -> dict:
+    texts, gt = [], []
+    for i, cs in enumerate(caps_per_image):
+        texts.extend(cs)
+        gt.extend([i] * len(cs))
+    return ev.retrieval_metrics(encode_eval(model, texts), img_emb, np.array(gt))
+
+
+# --------------------------------------------------------------------------- main
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--loss", choices=["distill", "contrastive", "both"], required=True)
+    ap.add_argument("--epochs", type=int, default=10, help="1 epoch = one pass over the 6,000 train images")
+    ap.add_argument("--max-steps", type=int, default=0, help="stop after N steps (smoke test); 0 = off")
+    ap.add_argument("--bs", type=int, default=64)
+    ap.add_argument("--lr", type=float, default=2e-5)
+    ap.add_argument("--temp", type=float, default=0.05, help="InfoNCE temperature (fixed)")
+    ap.add_argument("--lam", type=float, default=1.0, help="weight of the distillation loss in 'both'")
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    args = ap.parse_args()
+
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    dev = args.device
+    run_name = f"{args.loss}_ep{args.epochs}_lr{args.lr:g}_bs{args.bs}" + (f"_lam{args.lam:g}" if args.loss == "both" else "")
+    if args.max_steps:
+        run_name += f"_smoke{args.max_steps}"
+    out_dir = FT_DIR / run_name
+
+    # ---- data + leakage guard
+    test = ev.load_test_data()
+    test_md5 = {hashlib.md5(r["image"]["bytes"]).hexdigest() for r in load_split(ev.TR_DATASET, "test")}
+    leak = leakage_check(test_md5)
+    print("[leak] test images in train/val splits:", leak)
+
+    train_imgs, train_caps = tr_human_split("train")
+    val_imgs, val_caps = tr_human_split("validation")
+    pairs = mt_pairs_train()
+    print(f"[data] train images={len(train_imgs)} (human TR caps={sum(map(len, train_caps))}), "
+          f"val images={len(val_imgs)}, mt pairs={len(pairs)}")
+
+    # ---- frozen embeddings (CLIP image encoder, CLIP text encoder as teacher)
+    clip = SentenceTransformer(ev.IMAGE_MODEL, device=dev)
+    enc_img = lambda ims: ev.l2n(clip.encode(ims, batch_size=64, convert_to_numpy=True).astype(np.float32))
+    train_img_emb = cached(ev.CACHE_DIR / "img_emb_clip_vitb32_tr_train.npy", lambda: enc_img(train_imgs))
+    val_img_emb = cached(ev.CACHE_DIR / "img_emb_clip_vitb32_tr_val.npy", lambda: enc_img(val_imgs))
+    test_img_emb = ev.encode_images(test["images"], dev)
+    teacher_en = cached(ev.CACHE_DIR / "teacher_clip_text_mt_train_en.npy",
+                        lambda: clip.encode([p[1] for p in pairs], batch_size=256, convert_to_numpy=True).astype(np.float32))
+    del clip, train_imgs, val_imgs
+    torch.cuda.empty_cache()
+
+    train_img_t = torch.from_numpy(train_img_emb).to(dev)
+    teacher_t = torch.from_numpy(teacher_en).to(dev)
+
+    # ---- student
+    student = SentenceTransformer(ev.MULTI_TEXT_MODEL, device=dev)
+    base_val = evaluate(student, val_caps, val_img_emb)
+    print(f"[val] before fine-tuning: R@1={base_val['R@1']:.2f} MRR={base_val['MRR']:.2f}")
+
+    steps_per_epoch = len(train_caps) // args.bs
+    total_steps = steps_per_epoch * args.epochs if not args.max_steps else args.max_steps
+    opt = torch.optim.AdamW(student.parameters(), lr=args.lr, weight_decay=0.01)
+    warmup = max(1, int(0.1 * total_steps))
+    sched = torch.optim.lr_scheduler.LambdaLR(
+        opt, lambda s: min(1.0, (s + 1) / warmup) * max(0.0, (total_steps - s) / max(1, total_steps - warmup))
+        if s >= warmup else (s + 1) / warmup)
+    use_amp = dev == "cuda"
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+
+    pair_order = np.random.permutation(len(pairs))
+    pair_ptr = 0
+
+    def next_pair_batch():
+        nonlocal pair_ptr, pair_order
+        if pair_ptr + args.bs > len(pair_order):
+            pair_order, pair_ptr = np.random.permutation(len(pairs)), 0
+        idx = pair_order[pair_ptr:pair_ptr + args.bs]
+        pair_ptr += args.bs
+        return idx
+
+    history, best, step = [], None, 0
+    t0 = time.perf_counter()
+    for epoch in range(1, args.epochs + 1):
+        student.train()
+        img_order = np.random.permutation(len(train_caps))
+        run_loss = []
+        for b in range(steps_per_epoch):
+            if args.max_steps and step >= args.max_steps:
+                break
+            with torch.autocast("cuda", dtype=torch.float16, enabled=use_amp):
+                loss = torch.zeros((), device=dev)
+                if args.loss in ("contrastive", "both"):
+                    ids = img_order[b * args.bs:(b + 1) * args.bs]
+                    texts = [random.choice(train_caps[i]) for i in ids]
+                    t = F.normalize(student_forward(student, texts, dev).float(), dim=-1)
+                    logits = t @ train_img_t[ids].T / args.temp
+                    target = torch.arange(len(ids), device=dev)
+                    loss = loss + 0.5 * (F.cross_entropy(logits, target) + F.cross_entropy(logits.T, target))
+                if args.loss in ("distill", "both"):
+                    idx = next_pair_batch()
+                    tr_txt = [pairs[i][0] for i in idx]
+                    en_txt = [pairs[i][1] for i in idx]
+                    s = student_forward(student, tr_txt + en_txt, dev).float()
+                    tgt = teacher_t[idx].repeat(2, 1)
+                    d = (1 - F.cosine_similarity(s, tgt, dim=-1)).mean()
+                    loss = loss + (args.lam if args.loss == "both" else 1.0) * d
+            opt.zero_grad(set_to_none=True)
+            scaler.scale(loss).backward()
+            scaler.unscale_(opt)
+            torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0)
+            scaler.step(opt)
+            scaler.update()
+            sched.step()
+            run_loss.append(loss.item())
+            step += 1
+
+        val = evaluate(student, val_caps, val_img_emb)
+        rec = {"epoch": epoch, "step": step, "train_loss": float(np.mean(run_loss)) if run_loss else None,
+               "val_R@1": val["R@1"], "val_R@5": val["R@5"], "val_R@10": val["R@10"], "val_MRR": val["MRR"],
+               "elapsed_s": round(time.perf_counter() - t0, 1)}
+        history.append(rec)
+        print(f"[ep {epoch:2d}] step={step} loss={rec['train_loss']:.4f} val R@1={val['R@1']:.2f} "
+              f"R@10={val['R@10']:.2f} MRR={val['MRR']:.2f} ({rec['elapsed_s']}s)")
+        if best is None or val["R@1"] > best["val_R@1"]:
+            best = rec
+            student.save(str(out_dir / "best"))
+        if args.max_steps and step >= args.max_steps:
+            break
+
+    train_time = time.perf_counter() - t0
+
+    # ---- final test evaluation with the best checkpoint (by validation R@1)
+    best_model = SentenceTransformer(str(out_dir / "best"), device=dev)
+    caps, gt = test["tr"]
+    test_tr = ev.retrieval_metrics(encode_eval(best_model, caps), test_img_emb, gt)
+    caps, gt = test["en"]
+    multi_en = encode_eval(best_model, caps)
+    test_en = ev.retrieval_metrics(multi_en, test_img_emb, gt)
+    print(f"[test] best epoch {best['epoch']}: TR human R@1={test_tr['R@1']:.2f} R@5={test_tr['R@5']:.2f} "
+          f"R@10={test_tr['R@10']:.2f} MRR={test_tr['MRR']:.2f} | EN R@1={test_en['R@1']:.2f}")
+
+    result = {
+        "meta": {"date": datetime.now().isoformat(timespec="seconds"),
+                 "device": torch.cuda.get_device_name(0) if dev == "cuda" else "cpu",
+                 "torch": torch.__version__, "args": vars(args), "run_name": run_name,
+                 "train_time_s": round(train_time, 1), "steps": step, "steps_per_epoch": steps_per_epoch,
+                 "leakage_check": leak, "n_mt_pairs": len(pairs)},
+        "val_before": base_val, "history": history, "best": best,
+        "test_tr_human": test_tr, "test_en": test_en,
+    }
+    ev.OUT_DIR.mkdir(parents=True, exist_ok=True)
+    out = ev.OUT_DIR / f"finetune_{run_name}.json"
+    out.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"saved {out} and checkpoint {out_dir / 'best'}")
+
+
+if __name__ == "__main__":
+    main()
