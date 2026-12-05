@@ -17,9 +17,15 @@ The test split is evaluated once, with the best checkpoint, at the end.
 
 Leakage guard: asserts (by JPEG MD5) that no test image occurs in any train/validation split used here.
 
+General-domain distillation (--corpus): extra (EN, TR) pairs from ml/build_tr_corpus.py (COCO / Conceptual
+Captions, translated EN->TR offline) are added to the distillation pool. With --select-on xm the checkpoint is
+selected on the XM3600 validation part (ml/xm3600.py); the XM3600 test part is never touched here.
+
 Usage:
   python ml/finetune_tr.py --loss both
   python ml/finetune_tr.py --loss distill --max-steps 20      # smoke test
+  python ml/finetune_tr.py --loss both --corpus ml/cache/corpus_coco_100000.jsonl ml/cache/corpus_cc_100000.jsonl \
+      --distill-bs 128 --steps-per-epoch 500 --select-on xm
 """
 
 from __future__ import annotations
@@ -42,6 +48,7 @@ from PIL import Image
 from sentence_transformers import SentenceTransformer
 
 import eval_retrieval as ev
+import xm3600
 
 ROOT = Path(__file__).resolve().parent.parent
 FT_DIR = ROOT / "models" / "finetuned"
@@ -136,14 +143,36 @@ def main():
     ap.add_argument("--temp", type=float, default=0.05, help="InfoNCE temperature (fixed)")
     ap.add_argument("--lam", type=float, default=1.0, help="weight of the distillation loss in 'both'")
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--corpus", nargs="*", default=[],
+                    help="extra (en, tr) jsonl files from build_tr_corpus.py, added to the distillation pool")
+    ap.add_argument("--distill-bs", type=int, default=0, help="pairs per distillation batch (0 = --bs)")
+    ap.add_argument("--steps-per-epoch", type=int, default=0,
+                    help="0 = one pass over the 6,000 Flickr8k train images (93 steps at bs 64)")
+    ap.add_argument("--select-on", choices=["flickr", "xm"], default="flickr",
+                    help="validation set for model selection: Flickr8k-Turkish val or the XM3600 val part")
+    ap.add_argument("--mem-fraction", type=float, default=0.85, help="cap on the CUDA allocator (see main)")
+    ap.add_argument("--log-every", type=int, default=100)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = ap.parse_args()
+    args.distill_bs = args.distill_bs or args.bs
 
     random.seed(args.seed)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
     dev = args.device
+    if dev == "cuda":
+        # On Windows (WDDM) exceeding VRAM silently spills to system RAM and slows training ~6x;
+        # cap the allocator so that we get an explicit OOM instead.
+        torch.cuda.set_per_process_memory_fraction(args.mem_fraction)
     run_name = f"{args.loss}_ep{args.epochs}_lr{args.lr:g}_bs{args.bs}" + (f"_lam{args.lam:g}" if args.loss == "both" else "")
+    if args.corpus:
+        run_name += "_corpus-" + "+".join(Path(c).stem.replace("corpus_", "") for c in args.corpus)
+    if args.distill_bs != args.bs:
+        run_name += f"_dbs{args.distill_bs}"
+    if args.steps_per_epoch:
+        run_name += f"_spe{args.steps_per_epoch}"
+    if args.select_on != "flickr":
+        run_name += f"_sel-{args.select_on}"
     if args.max_steps:
         run_name += f"_smoke{args.max_steps}"
     out_dir = FT_DIR / run_name
@@ -157,8 +186,14 @@ def main():
     train_imgs, train_caps = tr_human_split("train")
     val_imgs, val_caps = tr_human_split("validation")
     pairs = mt_pairs_train()
+    n_flickr_pairs = len(pairs)
+    corpus_sizes = {}
+    for c in args.corpus:
+        rows = [json.loads(line) for line in Path(c).open(encoding="utf-8-sig") if line.strip()]
+        corpus_sizes[Path(c).name] = len(rows)
+        pairs.extend((r["tr"].strip(), r["en"].strip()) for r in rows)
     print(f"[data] train images={len(train_imgs)} (human TR caps={sum(map(len, train_caps))}), "
-          f"val images={len(val_imgs)}, mt pairs={len(pairs)}")
+          f"val images={len(val_imgs)}, flickr mt pairs={n_flickr_pairs}, corpus pairs={corpus_sizes}")
 
     # ---- frozen embeddings (CLIP image encoder, CLIP text encoder as teacher)
     clip = SentenceTransformer(ev.IMAGE_MODEL, device=dev)
@@ -166,8 +201,31 @@ def main():
     train_img_emb = cached(ev.CACHE_DIR / "img_emb_clip_vitb32_tr_train.npy", lambda: enc_img(train_imgs))
     val_img_emb = cached(ev.CACHE_DIR / "img_emb_clip_vitb32_tr_val.npy", lambda: enc_img(val_imgs))
     test_img_emb = ev.encode_images(test["images"], dev)
-    teacher_en = cached(ev.CACHE_DIR / "teacher_clip_text_mt_train_en.npy",
-                        lambda: clip.encode([p[1] for p in pairs], batch_size=256, convert_to_numpy=True).astype(np.float32))
+    enc_txt = lambda txt: clip.encode(txt, batch_size=256, convert_to_numpy=True).astype(np.float32)
+    teacher_parts = [cached(ev.CACHE_DIR / "teacher_clip_text_mt_train_en.npy",
+                            lambda: enc_txt([p[1] for p in pairs[:n_flickr_pairs]]))]
+    start = n_flickr_pairs
+    for c in args.corpus:
+        n = corpus_sizes[Path(c).name]
+        teacher_parts.append(cached(ev.CACHE_DIR / f"teacher_clip_text_{Path(c).stem}.npy",
+                                    lambda s=start, n=n: enc_txt([p[1] for p in pairs[s:s + n]])))
+        start += n
+    teacher_en = np.concatenate(teacher_parts)
+    assert len(teacher_en) == len(pairs)
+
+    xm_val = None
+    if args.select_on == "xm":
+        xm = xm3600.load_xm3600(with_images=False)
+        xm_img_path = ev.CACHE_DIR / "img_emb_clip_vitb32_xm3600.npy"
+        if not xm_img_path.exists():
+            np.save(xm_img_path, enc_img(xm3600.load_xm3600(with_images=True)["images"]))
+        mask = xm3600.split_masks(xm["ids"])["val"]
+        caps, gt = xm3600.subset(xm["tr"], mask)
+        per_img = [[] for _ in range(int(mask.sum()))]
+        for c, g in zip(caps, gt):
+            per_img[g].append(c)
+        xm_val = (per_img, np.load(xm_img_path)[mask])
+        print(f"[data] xm3600 val part: {mask.sum()} images, {len(caps)} TR queries (selection set)")
     del clip, train_imgs, val_imgs
     torch.cuda.empty_cache()
 
@@ -178,8 +236,12 @@ def main():
     student = SentenceTransformer(ev.MULTI_TEXT_MODEL, device=dev)
     base_val = evaluate(student, val_caps, val_img_emb)
     print(f"[val] before fine-tuning: R@1={base_val['R@1']:.2f} MRR={base_val['MRR']:.2f}")
+    if xm_val:
+        base_xm = evaluate(student, *xm_val)
+        base_val["xm_val"] = base_xm
+        print(f"[val] xm3600 val before fine-tuning: R@1={base_xm['R@1']:.2f} MRR={base_xm['MRR']:.2f}")
 
-    steps_per_epoch = len(train_caps) // args.bs
+    steps_per_epoch = args.steps_per_epoch or len(train_caps) // args.bs
     total_steps = steps_per_epoch * args.epochs if not args.max_steps else args.max_steps
     opt = torch.optim.AdamW(student.parameters(), lr=args.lr, weight_decay=0.01)
     warmup = max(1, int(0.1 * total_steps))
@@ -194,17 +256,25 @@ def main():
 
     def next_pair_batch():
         nonlocal pair_ptr, pair_order
-        if pair_ptr + args.bs > len(pair_order):
+        if pair_ptr + args.distill_bs > len(pair_order):
             pair_order, pair_ptr = np.random.permutation(len(pairs)), 0
-        idx = pair_order[pair_ptr:pair_ptr + args.bs]
-        pair_ptr += args.bs
+        idx = pair_order[pair_ptr:pair_ptr + args.distill_bs]
+        pair_ptr += args.distill_bs
         return idx
 
+    def image_batches():
+        """Endless stream of distinct-image batches; reshuffles after each full pass (remainder dropped)."""
+        while True:
+            order = np.random.permutation(len(train_caps))
+            for b in range(len(order) // args.bs):
+                yield order[b * args.bs:(b + 1) * args.bs]
+
+    img_stream = image_batches()
+    sel_key = "xm_val_R@1" if args.select_on == "xm" else "val_R@1"
     history, best, step = [], None, 0
     t0 = time.perf_counter()
     for epoch in range(1, args.epochs + 1):
         student.train()
-        img_order = np.random.permutation(len(train_caps))
         run_loss = []
         for b in range(steps_per_epoch):
             if args.max_steps and step >= args.max_steps:
@@ -212,7 +282,7 @@ def main():
             with torch.autocast("cuda", dtype=torch.float16, enabled=use_amp):
                 loss = torch.zeros((), device=dev)
                 if args.loss in ("contrastive", "both"):
-                    ids = img_order[b * args.bs:(b + 1) * args.bs]
+                    ids = next(img_stream)
                     texts = [random.choice(train_caps[i]) for i in ids]
                     t = F.normalize(student_forward(student, texts, dev).float(), dim=-1)
                     logits = t @ train_img_t[ids].T / args.temp
@@ -235,15 +305,25 @@ def main():
             sched.step()
             run_loss.append(loss.item())
             step += 1
+            if args.log_every and step % args.log_every == 0:
+                el = time.perf_counter() - t0
+                mem = torch.cuda.max_memory_allocated() / 2**30 if dev == "cuda" else 0
+                print(f"  step {step}/{total_steps} loss={np.mean(run_loss[-args.log_every:]):.4f} "
+                      f"{step / el:.2f} step/s peak_mem={mem:.2f} GiB", flush=True)
 
         val = evaluate(student, val_caps, val_img_emb)
         rec = {"epoch": epoch, "step": step, "train_loss": float(np.mean(run_loss)) if run_loss else None,
-               "val_R@1": val["R@1"], "val_R@5": val["R@5"], "val_R@10": val["R@10"], "val_MRR": val["MRR"],
-               "elapsed_s": round(time.perf_counter() - t0, 1)}
+               "val_R@1": val["R@1"], "val_R@5": val["R@5"], "val_R@10": val["R@10"], "val_MRR": val["MRR"]}
+        msg = f"val R@1={val['R@1']:.2f} R@10={val['R@10']:.2f} MRR={val['MRR']:.2f}"
+        if xm_val:
+            xv = evaluate(student, *xm_val)
+            rec.update({"xm_val_R@1": xv["R@1"], "xm_val_R@5": xv["R@5"], "xm_val_R@10": xv["R@10"],
+                        "xm_val_MRR": xv["MRR"]})
+            msg += f" | xm val R@1={xv['R@1']:.2f} R@10={xv['R@10']:.2f} MRR={xv['MRR']:.2f}"
+        rec["elapsed_s"] = round(time.perf_counter() - t0, 1)
         history.append(rec)
-        print(f"[ep {epoch:2d}] step={step} loss={rec['train_loss']:.4f} val R@1={val['R@1']:.2f} "
-              f"R@10={val['R@10']:.2f} MRR={val['MRR']:.2f} ({rec['elapsed_s']}s)")
-        if best is None or val["R@1"] > best["val_R@1"]:
+        print(f"[ep {epoch:2d}] step={step} loss={rec['train_loss']:.4f} {msg} ({rec['elapsed_s']}s)", flush=True)
+        if best is None or rec[sel_key] > best[sel_key]:
             best = rec
             student.save(str(out_dir / "best"))
         if args.max_steps and step >= args.max_steps:
@@ -266,7 +346,8 @@ def main():
                  "device": torch.cuda.get_device_name(0) if dev == "cuda" else "cpu",
                  "torch": torch.__version__, "args": vars(args), "run_name": run_name,
                  "train_time_s": round(train_time, 1), "steps": step, "steps_per_epoch": steps_per_epoch,
-                 "leakage_check": leak, "n_mt_pairs": len(pairs)},
+                 "leakage_check": leak, "n_flickr_mt_pairs": n_flickr_pairs, "corpus_pairs": corpus_sizes,
+                 "select_on": sel_key},
         "val_before": base_val, "history": history, "best": best,
         "test_tr_human": test_tr, "test_en": test_en,
     }
