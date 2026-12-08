@@ -27,11 +27,22 @@ android {
     versionCode = 1
     versionName = "0.1"
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-    ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
+  }
+
+  // One APK per ABI: arm64-v8a for phones, x86_64 for the emulator (sizes reported separately).
+  splits {
+    abi {
+      isEnable = true
+      reset()
+      include("arm64-v8a", "x86_64")
+      isUniversalApk = false
+    }
   }
 
   buildTypes {
     release {
+      // Signed with the debug key so the release build can be installed for measurements.
+      signingConfig = signingConfigs.getByName("debug")
       isMinifyEnabled = false
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
     }
