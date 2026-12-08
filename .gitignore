@@ -3,7 +3,8 @@ models/
 *.onnx
 *.onnx.data
 *.ort
-android/app/src/main/assets/*.onnx
+# android/app/src/main/assets is filled from models/ by the copyModels Gradle task
+android/app/src/main/assets/
 
 # Python
 __pycache__/
