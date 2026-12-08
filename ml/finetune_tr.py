@@ -279,31 +279,40 @@ def main():
         for b in range(steps_per_epoch):
             if args.max_steps and step >= args.max_steps:
                 break
-            with torch.autocast("cuda", dtype=torch.float16, enabled=use_amp):
-                loss = torch.zeros((), device=dev)
-                if args.loss in ("contrastive", "both"):
-                    ids = next(img_stream)
-                    texts = [random.choice(train_caps[i]) for i in ids]
-                    t = F.normalize(student_forward(student, texts, dev).float(), dim=-1)
-                    logits = t @ train_img_t[ids].T / args.temp
-                    target = torch.arange(len(ids), device=dev)
-                    loss = loss + 0.5 * (F.cross_entropy(logits, target) + F.cross_entropy(logits.T, target))
-                if args.loss in ("distill", "both"):
+            # Each loss term is backpropagated separately (gradients accumulate): same gradient as
+            # backpropagating the sum, but only one batch's activations are alive at a time. The heavier
+            # distillation term (2 x distill_bs sentences) runs first, before any gradient buffers exist.
+            opt.zero_grad(set_to_none=True)
+            loss_val = 0.0
+            if args.loss in ("distill", "both"):
+                with torch.autocast("cuda", dtype=torch.float16, enabled=use_amp):
                     idx = next_pair_batch()
                     tr_txt = [pairs[i][0] for i in idx]
                     en_txt = [pairs[i][1] for i in idx]
                     s = student_forward(student, tr_txt + en_txt, dev).float()
                     tgt = teacher_t[idx].repeat(2, 1)
-                    d = (1 - F.cosine_similarity(s, tgt, dim=-1)).mean()
-                    loss = loss + (args.lam if args.loss == "both" else 1.0) * d
-            opt.zero_grad(set_to_none=True)
-            scaler.scale(loss).backward()
+                    w = args.lam if args.loss == "both" else 1.0
+                    ld = w * (1 - F.cosine_similarity(s, tgt, dim=-1)).mean()
+                scaler.scale(ld).backward()
+                loss_val += ld.item()
+                del s, ld
+            if args.loss in ("contrastive", "both"):
+                with torch.autocast("cuda", dtype=torch.float16, enabled=use_amp):
+                    ids = next(img_stream)
+                    texts = [random.choice(train_caps[i]) for i in ids]
+                    t = F.normalize(student_forward(student, texts, dev).float(), dim=-1)
+                    logits = t @ train_img_t[ids].T / args.temp
+                    target = torch.arange(len(ids), device=dev)
+                    lc = 0.5 * (F.cross_entropy(logits, target) + F.cross_entropy(logits.T, target))
+                scaler.scale(lc).backward()
+                loss_val += lc.item()
+                del t, logits, lc
             scaler.unscale_(opt)
             torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0)
             scaler.step(opt)
             scaler.update()
             sched.step()
-            run_loss.append(loss.item())
+            run_loss.append(loss_val)
             step += 1
             if args.log_every and step % args.log_every == 0:
                 el = time.perf_counter() - t0
@@ -320,6 +329,8 @@ def main():
             rec.update({"xm_val_R@1": xv["R@1"], "xm_val_R@5": xv["R@5"], "xm_val_R@10": xv["R@10"],
                         "xm_val_MRR": xv["MRR"]})
             msg += f" | xm val R@1={xv['R@1']:.2f} R@10={xv['R@10']:.2f} MRR={xv['MRR']:.2f}"
+        if dev == "cuda":
+            torch.cuda.empty_cache()  # release evaluation blocks; limits fragmentation under the memory cap
         rec["elapsed_s"] = round(time.perf_counter() - t0, 1)
         history.append(rec)
         print(f"[ep {epoch:2d}] step={step} loss={rec['train_loss']:.4f} {msg} ({rec['elapsed_s']}s)", flush=True)
