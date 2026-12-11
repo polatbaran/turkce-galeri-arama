@@ -11,13 +11,38 @@ class GalleryPhoto(val id: Long, val dateModified: Long) {
   val uri: Uri get() = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
 }
 
+/** A MediaStore bucket, i.e. the folder a photo is in ("Camera", "Screenshots", ...). */
+data class Album(val id: String, val name: String, val count: Int)
+
 object Gallery {
-  /** Newest first; at most [limit] photos (0 = all). */
-  fun list(context: Context, limit: Int): List<GalleryPhoto> {
+  private val BUCKET_ID = MediaStore.Images.Media.BUCKET_ID
+  private val BUCKET_NAME = MediaStore.Images.Media.BUCKET_DISPLAY_NAME
+
+  /** Albums with their photo counts, largest first. Needs only the photo read permission. */
+  fun albums(context: Context): List<Album> {
+    val counts = LinkedHashMap<String, Pair<String, Int>>()
+    context.contentResolver.query(
+      MediaStore.Images.Media.EXTERNAL_CONTENT_URI, arrayOf(BUCKET_ID, BUCKET_NAME), null, null, null,
+    )?.use { c ->
+      val idCol = c.getColumnIndexOrThrow(BUCKET_ID)
+      val nameCol = c.getColumnIndexOrThrow(BUCKET_NAME)
+      while (c.moveToNext()) {
+        val id = c.getString(idCol) ?: continue
+        val prev = counts[id]
+        counts[id] = (prev?.first ?: c.getString(nameCol) ?: "(adsız)") to ((prev?.second ?: 0) + 1)
+      }
+    }
+    return counts.map { (id, v) -> Album(id, v.first, v.second) }.sortedByDescending { it.count }
+  }
+
+  /** Newest first; at most [limit] photos (0 = all); only the given albums ([albumIds] empty = whole gallery). */
+  fun list(context: Context, limit: Int, albumIds: Set<String> = emptySet()): List<GalleryPhoto> {
     val out = ArrayList<GalleryPhoto>()
     val proj = arrayOf(MediaStore.Images.Media._ID, MediaStore.Images.Media.DATE_MODIFIED)
+    val ids = albumIds.toList()
+    val selection = if (ids.isEmpty()) null else "$BUCKET_ID IN (${ids.joinToString(",") { "?" }})"
     context.contentResolver.query(
-      MediaStore.Images.Media.EXTERNAL_CONTENT_URI, proj, null, null,
+      MediaStore.Images.Media.EXTERNAL_CONTENT_URI, proj, selection, ids.toTypedArray().takeIf { it.isNotEmpty() },
       "${MediaStore.Images.Media.DATE_ADDED} DESC, ${MediaStore.Images.Media._ID} DESC",
     )?.use { c ->
       val idCol = c.getColumnIndexOrThrow(MediaStore.Images.Media._ID)

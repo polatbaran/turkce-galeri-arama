@@ -9,6 +9,7 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
+import io.github.polatbaran.galeriarama.data.AlbumPrefs
 import io.github.polatbaran.galeriarama.data.AppDatabase
 import io.github.polatbaran.galeriarama.data.Gallery
 import io.github.polatbaran.galeriarama.data.PhotoEmbedding
@@ -18,13 +19,16 @@ import io.github.polatbaran.galeriarama.ml.Encoders
 
 /**
  * Incremental indexing: encodes photos that are new or modified since they were indexed, removes vectors of
- * photos that are gone. Image encoding happens only here, never at search time.
+ * photos that are gone or no longer in the selected albums. Image encoding happens only here, never at search time.
  */
 class IndexWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, params) {
   override suspend fun doWork(): Result {
     val limit = inputData.getInt(KEY_LIMIT, 0)
     val dao = AppDatabase.get(applicationContext).photos()
-    val photos = Gallery.list(applicationContext, limit)
+    // Albums chosen by the user that still exist; none (or none left) means the whole gallery.
+    val existing = Gallery.albums(applicationContext).map { it.id }.toSet()
+    val albums = AlbumPrefs.get(applicationContext).intersect(existing)
+    val photos = Gallery.list(applicationContext, limit, albums)
     val known = dao.idsAndDates().associate { it.mediaId to it.dateModified }
     val wanted = photos.map { it.id }.toHashSet()
     dao.delete(known.keys.filter { it !in wanted })

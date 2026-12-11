@@ -14,7 +14,16 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.LaunchedEffect
+import io.github.polatbaran.galeriarama.data.Album
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
@@ -58,6 +67,8 @@ fun MainScreen(vm: MainViewModel = viewModel()) {
   val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted = it }
   var query by rememberSaveable { mutableStateOf("") }
   val keyboard = LocalSoftwareKeyboardController.current
+  var showAlbums by remember { mutableStateOf(false) }
+  LaunchedEffect(granted) { if (granted) vm.loadAlbums() }
 
   Column(Modifier.fillMaxSize().safeDrawingPadding().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
     Text("Galeride Türkçe arama", style = MaterialTheme.typography.titleLarge)
@@ -71,8 +82,13 @@ fun MainScreen(vm: MainViewModel = viewModel()) {
 
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
       Text("İndeks: ${s.indexedCount} fotoğraf", Modifier.weight(1f))
-      OutlinedButton(enabled = !s.indexing && s.modelsReady, onClick = { vm.startIndexing(500) }) { Text("İndeksle (500)") }
-      OutlinedButton(enabled = !s.indexing && s.modelsReady, onClick = { vm.startIndexing(0) }) { Text("Tümü") }
+      OutlinedButton(enabled = !s.indexing, onClick = { vm.loadAlbums(); showAlbums = true }) { Text("Albümler") }
+      OutlinedButton(enabled = !s.indexing && s.modelsReady, onClick = { vm.startIndexing() }) { Text("İndeksle") }
+    }
+    Text("Kaynak: " + sourceText(s.albums, s.selectedAlbums), style = MaterialTheme.typography.bodySmall)
+    if (showAlbums) {
+      AlbumDialog(s.albums, s.selectedAlbums, onDismiss = { showAlbums = false },
+        onConfirm = { vm.setSelectedAlbums(it); showAlbums = false })
     }
     if (!s.modelsReady && s.error == null) Text("Modeller yükleniyor…")
     if (s.indexing) {
@@ -105,4 +121,43 @@ fun MainScreen(vm: MainViewModel = viewModel()) {
       }
     }
   }
+}
+
+private fun sourceText(albums: List<Album>, selected: Set<String>): String {
+  if (selected.isEmpty()) return "tüm galeri"
+  val names = albums.filter { it.id in selected }.map { it.name }
+  return if (names.size <= 2) names.joinToString(", ") else "${names.size} albüm seçili"
+}
+
+/** Checkbox list of albums. Nothing ticked = whole gallery. */
+@Composable
+private fun AlbumDialog(albums: List<Album>, selected: Set<String>, onDismiss: () -> Unit,
+                        onConfirm: (Set<String>) -> Unit) {
+  var picked by remember { mutableStateOf(selected) }
+  AlertDialog(
+    onDismissRequest = onDismiss,
+    title = { Text("İndekslenecek albümler") },
+    text = {
+      Column {
+        Text("Hiçbiri seçilmezse tüm galeri indekslenir. Seçimden çıkarılan albümlerin fotoğrafları bir sonraki " +
+          "indekslemede indeksten silinir.", style = MaterialTheme.typography.bodySmall)
+        LazyColumn(Modifier.heightIn(max = 360.dp)) {
+          items(albums, key = { it.id }) { a ->
+            Row(Modifier.fillMaxWidth().clickable { picked = if (a.id in picked) picked - a.id else picked + a.id },
+              verticalAlignment = Alignment.CenterVertically) {
+              Checkbox(checked = a.id in picked, onCheckedChange = null)
+              Text("${a.name} (${a.count})")
+            }
+          }
+        }
+      }
+    },
+    confirmButton = { TextButton(onClick = { onConfirm(picked) }) { Text("Tamam") } },
+    dismissButton = {
+      Row {
+        TextButton(onClick = { picked = emptySet() }) { Text("Tüm galeri") }
+        TextButton(onClick = onDismiss) { Text("İptal") }
+      }
+    },
+  )
 }

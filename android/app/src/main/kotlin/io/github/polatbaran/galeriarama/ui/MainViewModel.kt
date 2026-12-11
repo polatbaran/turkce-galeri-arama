@@ -8,7 +8,10 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
+import io.github.polatbaran.galeriarama.data.Album
+import io.github.polatbaran.galeriarama.data.AlbumPrefs
 import io.github.polatbaran.galeriarama.data.AppDatabase
+import io.github.polatbaran.galeriarama.data.Gallery
 import io.github.polatbaran.galeriarama.data.GalleryPhoto
 import io.github.polatbaran.galeriarama.index.IndexWorker
 import io.github.polatbaran.galeriarama.ml.Encoders
@@ -33,6 +36,9 @@ data class UiState(
   val results: List<ResultItem> = emptyList(),
   val timing: String? = null,
   val error: String? = null,
+  val albums: List<Album> = emptyList(),
+  /** Selected album ids; empty = whole gallery. */
+  val selectedAlbums: Set<String> = emptySet(),
 )
 
 class MainViewModel(app: Application) : AndroidViewModel(app) {
@@ -77,7 +83,22 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     _state.update { it.copy(indexedCount = idx.size) }
   }
 
-  fun startIndexing(limit: Int) = IndexWorker.start(getApplication(), limit)
+  fun startIndexing() = IndexWorker.start(getApplication(), 0)
+
+  /** Called once the photo permission is granted: album list and the saved choice (only albums that still exist). */
+  fun loadAlbums() {
+    viewModelScope.launch {
+      val app = getApplication<Application>()
+      val albums = withContext(Dispatchers.IO) { Gallery.albums(app) }
+      val ids = albums.map { it.id }.toSet()
+      _state.update { it.copy(albums = albums, selectedAlbums = AlbumPrefs.get(app).intersect(ids)) }
+    }
+  }
+
+  fun setSelectedAlbums(ids: Set<String>) {
+    AlbumPrefs.set(getApplication(), ids)
+    _state.update { it.copy(selectedAlbums = ids) }
+  }
 
   fun search(query: String, k: Int = 30) {
     val q = query.trim()
