@@ -1,0 +1,54 @@
+@startuml use_case
+' Use-case diagram. Render: see docs/diagrams/README.md
+!pragma layout smetana
+left to right direction
+skinparam defaultFontName "Times New Roman"
+skinparam defaultFontSize 14
+skinparam shadowing false
+skinparam packageStyle rectangle
+skinparam usecase {
+  BackgroundColor white
+  BorderColor black
+}
+skinparam actor {
+  BorderColor black
+}
+
+actor "Kullanıcı" as user
+actor "Geliştirici /\nDeğerlendirici" as dev
+actor "Android\n(galeri ve izin sistemi)" as gallery <<sistem>>
+
+rectangle "Galeri Arama Uygulaması (Android, çevrimdışı)" {
+  usecase "Galeri iznini ver" as UC1
+  usecase "Fotoğrafları indeksle" as UC2
+  usecase "Fotoğrafı vektöre çevir" as UC2a
+  usecase "Albüm seç" as UC2b
+  usecase "Yeni fotoğrafları indeksle" as UC2c
+  usecase "Türkçe sorguyla ara" as UC3
+  usecase "Sorguyu vektöre çevir" as UC3a
+  usecase "Sonuç fotoğrafını görüntüle" as UC4
+}
+
+rectangle "Model hazırlama (bilgisayar, Python)" {
+  usecase "Metin modelini\nTürkçe için eğit" as UC5
+  usecase "Erişim doğruluğunu ölç" as UC6
+  usecase "Modelleri mobile aktar\n(ONNX, int8, doğrulama)" as UC7
+}
+
+user -- UC1
+user -- UC2
+user -- UC3
+user -- UC4
+
+UC2 ..> UC2a : <<include>>
+UC2b ..> UC2 : <<extend>>
+UC2c ..> UC2 : <<extend>>
+UC3 ..> UC3a : <<include>>
+
+UC1 -- gallery
+UC2 -- gallery
+
+dev -- UC5
+dev -- UC6
+dev -- UC7
+@enduml
