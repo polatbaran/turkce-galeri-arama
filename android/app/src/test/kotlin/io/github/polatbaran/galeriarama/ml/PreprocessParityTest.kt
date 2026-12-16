@@ -9,7 +9,7 @@ import org.junit.Test
 
 /**
  * The Kotlin CLIP preprocessing must reproduce the Python one (PIL bicubic resize, center crop,
- * CLIP mean/std). Expected tensors come from ml/make_android_fixtures.py (PNG inputs, so decoding is lossless).
+ * CLIP mean/std). Expected tensors come from ml/make_android_fixtures.py (synthetic PNG inputs, so decoding is lossless).
  */
 class PreprocessParityTest {
   @Test
