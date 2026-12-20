@@ -1,6 +1,8 @@
 package io.github.polatbaran.galeriarama.index
 
 import android.content.Context
+import android.media.MediaScannerConnection
+import android.os.Environment
 import android.os.SystemClock
 import android.util.Log
 import androidx.work.CoroutineWorker
@@ -16,6 +18,9 @@ import io.github.polatbaran.galeriarama.data.PhotoEmbedding
 import io.github.polatbaran.galeriarama.data.VectorCodec
 import io.github.polatbaran.galeriarama.ml.ClipPreprocess
 import io.github.polatbaran.galeriarama.ml.Encoders
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.resume
 
 /**
  * Incremental indexing: encodes photos that are new or modified since they were indexed, removes vectors of
@@ -24,6 +29,7 @@ import io.github.polatbaran.galeriarama.ml.Encoders
 class IndexWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx, params) {
   override suspend fun doWork(): Result {
     val limit = inputData.getInt(KEY_LIMIT, 0)
+    rescanGalleryFolders(applicationContext)
     val dao = AppDatabase.get(applicationContext).photos()
     // Albums chosen by the user that still exist; none (or none left) means the whole gallery.
     val existing = Gallery.albums(applicationContext).map { it.id }.toSet()
@@ -73,6 +79,25 @@ class IndexWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(ctx,
     else "$done fotoğraf indekslendi" + (if (failed > 0) ", $failed atlandı" else "") +
       ". Görüntü başına: çözme ${decodeMs / n} ms, ön işleme ${preMs / n} ms, model ${modelMs / n} ms."
     return Result.success(workDataOf(KEY_SUMMARY to summary, KEY_DONE to done, KEY_TOTAL to todo.size))
+  }
+
+  /**
+   * Asks the system media scanner to re-read the usual photo folders before listing photos. Files copied in from
+   * outside (for example dragged onto the emulator window, which leaves the gallery entry marked pending) only
+   * become visible to apps after such a scan.
+   */
+  private suspend fun rescanGalleryFolders(ctx: Context) {
+    val dirs = listOf(Environment.DIRECTORY_DOWNLOADS, Environment.DIRECTORY_PICTURES, Environment.DIRECTORY_DCIM)
+      .map { Environment.getExternalStoragePublicDirectory(it).absolutePath }
+      .toTypedArray()
+    withTimeoutOrNull(15_000) {
+      suspendCancellableCoroutine { cont ->
+        var left = dirs.size
+        MediaScannerConnection.scanFile(ctx, dirs, null) { _, _ ->
+          synchronized(this) { left -= 1; if (left == 0 && cont.isActive) cont.resume(Unit) }
+        }
+      }
+    }
   }
 
   companion object {

@@ -26,6 +26,7 @@ import androidx.compose.runtime.LaunchedEffect
 import io.github.polatbaran.galeriarama.data.Album
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -109,7 +110,10 @@ fun MainScreen(vm: MainViewModel = viewModel()) {
     }
     s.timing?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
 
-    LazyVerticalGrid(columns = GridCells.Fixed(3), horizontalArrangement = Arrangement.spacedBy(4.dp),
+    // a new result list starts at the top, not at the previous search's scroll position
+    val gridState = rememberLazyGridState()
+    LaunchedEffect(s.results) { gridState.scrollToItem(0) }
+    LazyVerticalGrid(state = gridState, columns = GridCells.Fixed(3), horizontalArrangement = Arrangement.spacedBy(4.dp),
       verticalArrangement = Arrangement.spacedBy(4.dp), modifier = Modifier.fillMaxSize()) {
       itemsIndexed(s.results, key = { _, r -> r.uri.toString() }) { i, r ->
         Box(Modifier.aspectRatio(1f)) {
