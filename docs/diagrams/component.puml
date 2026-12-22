@@ -22,27 +22,27 @@ skinparam artifact {
 }
 
 package "Bilgisayar: model hazırlama (bir kez, Python)" as pc {
-  database "Veri setleri\n[Hugging Face: Flickr8k-TR, XM3600,\nCOCO ve Conceptual Captions (TR'ye çevrilmiş)]" as data
-  component "Eğitim\n[PyTorch, sentence-transformers]" as train
-  component "Dışa aktarma ve küçültme\n[ONNX, onnxruntime: int8, doğrulama]" as export
+  database "Veri setleri\n[Hugging Face: Flickr8k-TR,\nXM3600, COCO ve\nConceptual Captions]" as data
+  component "Eğitim\n[PyTorch,\nsentence-transformers]" as train
+  component "Dışa aktarma ve küçültme\n[ONNX, onnxruntime,\nint8]" as export
   component "Değerlendirme\n[Recall@K, MRR]" as evaluate
 }
 
 package "Model dosyaları (APK'nın içinde)" as files {
-  artifact "image_encoder_int8.onnx\n(CLIP ViT-B/32, 92 MB)" as imgmodel
-  artifact "text_encoder_int8.onnx\n(Türkçe metin modeli, 129 MB)" as txtmodel
+  artifact "image_encoder_int8.onnx\n(CLIP ViT-B/32, 96,2 MB)" as imgmodel
+  artifact "text_encoder_int8.onnx\n(Türkçe metin modeli, 135,7 MB)" as txtmodel
   artifact "vocab.txt\n(119.547 parça)" as vocab
 }
 
 package "Telefon: Android uygulaması (çevrimdışı, internet izni yok)" as phone {
-  component "Arayüz\n[Kotlin, Jetpack Compose, Coil]" as ui
+  component "Arayüz\n[Kotlin, Jetpack\nCompose, Coil]" as ui
   component "İndeksleme işçisi\n[WorkManager]" as worker
-  component "Galeri erişimi\n[MediaStore, ImageDecoder]" as gallery
-  component "Görüntü ön işleme\n[Kotlin, Python ile doğrulandı]" as prep
-  component "Tokenizer\n[Kotlin WordPiece, Python ile doğrulandı]" as tok
+  component "Galeri erişimi\n[MediaStore,\nImageDecoder]" as gallery
+  component "Görüntü ön işleme\n[Kotlin, Python ile\ndoğrulandı]" as prep
+  component "Tokenizer\n[Kotlin WordPiece,\nPython ile doğrulandı]" as tok
   component "Model çalıştırıcı\n[ONNX Runtime Android]" as ort
   component "Arama motoru\n[Kotlin, iç çarpım, top-K]" as search
-  database "Vektör veritabanı\n[Room / SQLite, 512-d vektör]" as db
+  database "Vektör veritabanı\n[Room / SQLite,\n512-d vektör]" as db
 }
 
 data --> train
