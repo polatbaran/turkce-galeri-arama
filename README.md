@@ -163,7 +163,8 @@ Android tarafında yeniden yazılan adımların Python'daki karşılıklarıyla 
 
 ## Veri setleri ve lisanslar
 
-Depoda veri seti veya eğitilmiş model dağıtılmaz. Betikler, verileri ve hazır modelleri kaynaklarından indirir.
+Bu depodaki kaynak kod [MIT lisansı](LICENSE) ile sunulmaktadır. Ekran görüntülerindeki fotoğraflar, veri setleri ve
+hazır modeller kendi lisanslarına tabidir. Depoda veri seti veya eğitilmiş model dağıtılmaz. Betikler, verileri ve hazır modelleri kaynaklarından indirir.
 
 | Kaynak | Kullanım | Lisans |
 |---|---|---|
