@@ -19,7 +19,7 @@ import org.junit.runner.RunWith
  * app itself indexed (Android JPEG decoding + subsampling + Kotlin preprocessing + int8 ONNX on the device).
  * Compare with ml/verify_parity.py "onnx_int8" on xm3600_test (PC, PIL decoding).
  *
- * Preconditions: the 2,600 XM3600 test photos are in the gallery and indexed by the app ("Tümü"); the query file
+ * Preconditions: the 2,600 XM3600 test photos are in the gallery and indexed by the app; the query file
  * (ml/export_gallery.py manifest.json) is in androidTest assets as xm3600_manifest.json.
  * Run without uninstalling the app (its database is the input): adb shell am instrument -w -e class
  * io.github.polatbaran.galeriarama.OnDeviceRetrievalTest io.github.polatbaran.galeriarama.test/androidx.test.runner.AndroidJUnitRunner
